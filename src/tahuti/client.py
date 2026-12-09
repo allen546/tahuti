@@ -909,6 +909,82 @@ class ManageBacClient:
                     raise
         raise last_exc  # type: ignore[misc]
 
+    def resolve_attachment_url(self, url: str) -> dict:
+        """Resolve a ManageBac ``/attachments/...`` link to its signed download URL.
+
+        The link ``view_task`` reports needs the session cookie, but it answers
+        with a redirect to a short-lived pre-signed storage URL that needs none.
+        This performs only the cookie-bearing hops and returns the first URL
+        that leaves our own host, so a caller without the session can fetch it.
+
+        The cookie is only ever sent to our own host: *url* must be HTTPS on
+        ``self.base``, and the walk stops at the first off-host ``Location``
+        without requesting it. The file body is never read.
+
+        Returns ``{"resolved": True, "url": <signed url>}``, or
+        ``{"resolved": False, "url": <url>, "reason": ...}`` when the server
+        serves the file itself instead of redirecting.
+
+        Raises
+        ------
+        CommandError
+            If *url* is not an HTTPS URL on this school's host, or a hop drops TLS.
+        SessionExpiredError
+            If the walk lands on the sign-in page.
+        """
+        base = urlparse(self.base)
+        start = urlparse(url)
+        if start.scheme.lower() != "https" or start.netloc.lower() != base.netloc.lower():
+            raise CommandError(
+                "attachment_url_not_allowed",
+                f"Refusing to resolve {url!r}: not an https URL on {base.netloc}",
+            )
+
+        current = url
+        for _hop in range(_MAX_REDIRECT_HOPS):
+            self._respect_rate_limit()
+            response = self.session.request(
+                "GET",
+                current,
+                allow_redirects=False,
+                stream=True,  # never download the body
+                headers={"Referer": self.base},
+                timeout=30,
+            )
+            try:
+                status = response.status_code
+                location = (response.headers.get("Location") or "").strip()
+            finally:
+                response.close()
+
+            if status not in _REDIRECT_STATUSES or not location:
+                if status >= 400:
+                    raise CommandError(
+                        "attachment_fetch_failed",
+                        f"Attachment request returned HTTP {status}",
+                    )
+                return {
+                    "resolved": False,
+                    "url": current,
+                    "reason": "server serves the file directly (no redirect to storage)",
+                }
+
+            next_url = urljoin(current, location)
+            self._assert_allowed_transport(next_url)
+            nxt = urlparse(next_url)
+            if nxt.netloc.lower() != base.netloc.lower():
+                return {"resolved": True, "url": next_url}
+            if nxt.path.rstrip("/").split("/")[-1] == "login":
+                raise SessionExpiredError(
+                    "Session expired: attachment link redirected to the sign-in page"
+                )
+            current = next_url
+
+        raise CommandError(
+            "redirect_loop",
+            f"Too many redirects (> {_MAX_REDIRECT_HOPS}) from {url!r}",
+        )
+
     # ── Internal helpers ────────────────────────────────────────────────
 
     def _get_url_lock(self, url: str) -> threading.Lock:

@@ -452,6 +452,52 @@ def view_task(
     return json.dumps({"task": task, "detail": detail}, indent=2, ensure_ascii=False)
 
 
+@mcp.tool()
+def resolve_attachment_url(
+    attachment_url: str,
+    school: str | None = None,
+    domain: str | None = None,
+    cookie: str | None = None,
+    profile: str | None = None,
+    verify_tls: bool = True,
+    retry: int = 3,
+) -> str:
+    """Turn a task attachment link into a directly downloadable URL.
+
+    Attachment URLs from view_task / get_teacher_feedback
+    (https://<school>.managebac.cn/attachments/...) need the user's login
+    session, so curl/wget on them just gets redirected to the sign-in page.
+    This tool uses the session to follow the link and returns the short-lived
+    pre-signed storage URL it redirects to, which needs no cookie and can be
+    downloaded with plain curl. Use it promptly: the signed URL expires.
+
+    Returns {"resolved": true, "url": ...}. If "resolved" is false the server
+    serves the file itself and cannot be downloaded without the session.
+
+    Args:
+        attachment_url: Full attachment URL as returned by view_task
+        school: School subdomain
+        domain: Base domain
+        cookie: Session cookie override
+        profile: Profile name
+        verify_tls: Set to False to disable TLS certificate verification
+        retry: Max retries with exponential backoff (default 3, 0=off)
+    """
+    _state, client, _email = build_client(
+        school=school,
+        domain=domain,
+        cookie=cookie,
+        profile=profile,
+        verify=verify_tls,
+        retry=retry,
+    )
+    try:
+        result = client.resolve_attachment_url(attachment_url)
+    except Exception as exc:  # noqa: BLE001 - tools report errors as JSON
+        return _error_payload(exc)
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
 # ── File submission ─────────────────────────────────────────────────────
 
 
