@@ -1079,3 +1079,55 @@ class TestNoneTTL:
     def test_an_explicit_ttl_is_untouched(self, tmp_path):
         c = ResponseCache(cache_dir=tmp_path, ttl=1234)
         assert c.ttl == 1234
+
+
+# ── read_through: `--refresh` bypasses reads, never writes ────────────────
+#
+# `enabled=False` switches the cache off entirely — nothing read, nothing
+# written.  `read_through=False` is the narrower switch `--refresh` needs: every
+# read misses so the caller re-fetches, but `put()` still lands, so the run
+# leaves the cache fresher than it found it.  Collapsing the two — which is what
+# `enabled=not refresh` did — meant a 189-page `--details` crawl fetched
+# everything and kept nothing.
+
+
+class TestReadThrough:
+    def test_default_is_read_through(self, tmp_path: Path):
+        assert ResponseCache(cache_dir=tmp_path).read_through is True
+
+    def test_reads_miss_while_writes_land(self, tmp_path: Path):
+        cache = ResponseCache(cache_dir=tmp_path, read_through=False)
+        cache.put("https://example.com", "fresh", 200)
+        key = cache._key("https://example.com")
+        assert cache.get("https://example.com") is None
+        assert (tmp_path / f"{key}.json").exists()
+
+    def test_a_later_run_with_reads_enabled_sees_the_refreshed_entry(
+        self, tmp_path: Path
+    ):
+        """The whole point: `--refresh` must leave the cache usable."""
+        ResponseCache(cache_dir=tmp_path, read_through=False).put(
+            "https://example.com", "fresh", 200
+        )
+        body, status = ResponseCache(cache_dir=tmp_path).get("https://example.com")
+        assert (body, status) == ("fresh", 200)
+
+    def test_allow_stale_still_reads(self, tmp_path: Path):
+        """The transient-failure fallback must survive `--refresh`."""
+        cache = ResponseCache(cache_dir=tmp_path, read_through=False)
+        cache.put("https://example.com", "body", 200)
+        assert cache.get("https://example.com", allow_stale=True) == ("body", 200)
+
+    def test_get_entry_still_reads_for_etag_revalidation(self, tmp_path: Path):
+        cache = ResponseCache(cache_dir=tmp_path, read_through=False)
+        cache.put("https://example.com", "body", 200, etag='W/"x"')
+        entry = cache.get_entry("https://example.com")
+        assert entry is not None
+        assert entry["etag"] == 'W/"x"'
+
+    def test_disabled_still_wins(self, tmp_path: Path):
+        """`enabled=False` remains the master switch."""
+        cache = ResponseCache(cache_dir=tmp_path, enabled=False, read_through=True)
+        cache.put("https://example.com", "body", 200)
+        assert cache.get("https://example.com") is None
+        assert not list(tmp_path.glob("*.json"))

@@ -433,7 +433,14 @@ class TestBuildClient:
         state, client, email = build_client(cookie="c")
         assert client.domain == "managebac.cn"
 
-    def test_refresh_disables_cache(self, tmp_path: Path, monkeypatch):
+    def test_refresh_bypasses_reads_but_keeps_writes(self, tmp_path: Path, monkeypatch):
+        """`--refresh` must refresh: reads miss, writes still land.
+
+        It used to switch the cache off outright (`enabled=not refresh`), so a
+        189-page `--details` crawl fetched everything and kept nothing, and the
+        next run without `--refresh` served the stale copies until their TTL
+        ran out.  The write path itself is covered in `test_cache.py`.
+        """
         config_path = tmp_path / "config.json"
         session_path = tmp_path / "session.json"
         config_path.write_text(
@@ -444,7 +451,8 @@ class TestBuildClient:
         monkeypatch.setenv("MANAGEBAC_SESSION", str(session_path))
 
         state, client, email = build_client(cookie="c", refresh=True)
-        assert client.cache.enabled is False
+        assert client.cache.enabled is True
+        assert client.cache.read_through is False
 
     def test_cache_ttl_override(self, tmp_path: Path, monkeypatch):
         config_path = tmp_path / "config.json"

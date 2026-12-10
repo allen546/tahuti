@@ -240,7 +240,16 @@ def build_client(
     # and a plain `tahuti list` paid for it in re-crawls it had not asked for.
     # It holds grade pages and the MNN-hub JWT, which is why `logout` clears it
     # rather than why a login may switch it off.
-    cache = ResponseCache(cache_dir=cache_dir, enabled=not refresh, ttl=resolved_ttl)
+    #
+    # `refresh` bypasses reads without disabling writes: `--refresh` re-fetches
+    # and writes what it fetched back, so the run leaves the cache *fresher*
+    # than it found it.  Switching the whole cache off (`enabled=not refresh`,
+    # which is what this did) threw away every page it fetched — 189 of them on
+    # a `--details` crawl — and left the next run without `--refresh` serving the
+    # stale copies until their TTL expired.
+    cache = ResponseCache(
+        cache_dir=cache_dir, ttl=resolved_ttl, read_through=not refresh
+    )
     client = ManageBacClient(
         school, domain=domain, cache=cache, verify=verify, retry=retry
     )

@@ -40,6 +40,7 @@ class ResponseCache:
         cache_dir: Path | str | None = None,
         ttl: int = DEFAULT_TTL,
         enabled: bool = True,
+        read_through: bool = True,
     ):
         self.cache_dir = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
         # A None TTL is not "cache forever", it is a TypeError waiting for the
@@ -48,6 +49,17 @@ class ResponseCache:
         # bypasses that layer, so it is defended here too.
         self.ttl = DEFAULT_TTL if ttl is None else ttl
         self.enabled = enabled
+        # `enabled` is the master switch: nothing is read *or written*.
+        # `read_through` is the narrower one `--refresh` needs — every read
+        # misses, so the caller re-fetches, but `put()` still writes, so the
+        # fetch *refreshes* the cache instead of being thrown away.
+        #
+        # The two used to be one flag (`enabled=not refresh`), which made
+        # `tahuti list --refresh` pay for every request and keep none of it:
+        # a 189-page `--details` crawl wrote nothing, so the next run without
+        # `--refresh` still served the old pages until their TTL ran out.
+        # `--refresh` now means what its name says.
+        self.read_through = read_through
 
     def _key(self, url: str) -> str:
         return hashlib.sha256(url.encode()).hexdigest()[:32]
@@ -55,7 +67,9 @@ class ResponseCache:
     def _path(self, url: str) -> Path:
         return self.cache_dir / f"{self._key(url)}.json"
 
-    def _read_entry(self, url: str) -> dict | None:
+    def _read_entry(
+        self, url: str, *, ignore_read_through: bool = False
+    ) -> dict | None:
         """Read and decode the entry stored for *url*, or ``None`` if there is none.
 
         :meth:`get` and :meth:`get_entry` share this and nothing else.  They
@@ -68,8 +82,16 @@ class ResponseCache:
         expensive kind of duplication.  It was also the kind that drifts: this
         pair had already grown apart on whether an entry with no ``"body"``
         reads as absent or as a crash.
+
+        *ignore_read_through* is for the two callers that must still see a
+        stored entry while ``read_through`` is off: the stale-content fallback in
+        ``client._get`` and the ETag revalidation path.  Both are about what is
+        already on disk, not about whether a fresh answer may be served, so
+        ``--refresh`` must not blind them.
         """
         if not self.enabled:
+            return None
+        if not self.read_through and not ignore_read_through:
             return None
         p = self._path(url)
         if not p.exists():
@@ -90,8 +112,13 @@ class ResponseCache:
         An entry may record its own ``ttl`` — see :meth:`put` — and that wins
         over the cache's, because the two describe different horizons: the
         webcal token outlives the 171 KB page it is scraped from.
+
+        With ``read_through`` off every call misses, so ``--refresh`` re-fetches.
+        ``allow_stale`` is exempt: it is the fallback that keeps a transient
+        network failure from turning into a hard error, and losing it would
+        make ``--refresh`` the least resilient way to run.
         """
-        data = self._read_entry(url)
+        data = self._read_entry(url, ignore_read_through=allow_stale)
         if data is None:
             return None
 
@@ -119,8 +146,12 @@ class ResponseCache:
         :meth:`get` disagrees and raises ``KeyError`` on the same file; that is
         the one asymmetry left between the two, and it is deliberate on both
         sides — see :meth:`_read_entry`.
+
+        ``read_through`` does not apply here: this is the conditional-request
+        path, which needs the stored ``etag`` *and* the stored body precisely so
+        it can ask "has this changed?" rather than re-download it.
         """
-        data = self._read_entry(url)
+        data = self._read_entry(url, ignore_read_through=True)
         if data is None or "body" not in data:
             return None
         return data

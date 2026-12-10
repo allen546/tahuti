@@ -545,11 +545,16 @@ class TestCachePolicy:
         )
         assert client.cache.enabled is True
 
-    def test_refresh_still_disables_it(self, state_dir, managebac):
+    def test_refresh_bypasses_reads_without_disabling_writes(
+        self, state_dir, managebac
+    ):
+        """`--refresh` re-fetches *and* writes back; it no longer switches the
+        cache off, which used to throw away every page it fetched."""
         _state, client, _email = build_client(
             school=SCHOOL, email=EMAIL, password=PASSWORD, refresh=True
         )
-        assert client.cache.enabled is False
+        assert client.cache.enabled is True
+        assert client.cache.read_through is False
 
     def test_logout_clears_the_cache(self, state_dir, capsys):
         """The cache holds grade pages and the hub JWT, so logout empties it."""
