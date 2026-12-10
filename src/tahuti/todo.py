@@ -56,7 +56,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .config import DEFAULT_EMPTY_HOMEWORK_PCT, _write_json
 from .task_status import GradeStatus, get_grade_status, is_task_submitted
@@ -368,3 +368,101 @@ def set_override(state: dict[str, Any], bucket: str, task_id: str, on: bool) -> 
     elif state[bucket].pop(task_id, None) is not None:
         changed = True
     return changed
+
+
+# -- Evidence carry-over ------------------------------------------------
+
+# The card fields whose change means the dropbox may have changed too.  The
+# snapshot merge already invalidates the cached detail pages on exactly these,
+# so stale evidence must not outlive the pages it was read from.
+_CARRY_GUARD_FIELDS = ("grade_letter", "grade_score", "status")
+
+
+def carry_todo_evidence(old_task: dict[str, Any], new_task: dict[str, Any]) -> bool:
+    """Copy *old_task*'s dropbox evidence onto a freshly crawled *new_task*.
+
+    A crawl builds every task dict from scratch, so without this the evidence
+    ``list --todo`` saved would be lost on every crawl, and its 24 h TTL would in
+    practice be the snapshot's 15-minute one.  Nothing is carried when the card
+    changed (grade, status or labels): that is the signal that the dropbox may
+    have changed as well, and the evidence is fetched again.  Returns whether
+    anything was copied.
+    """
+    if "todo_evidence" in new_task:
+        return False
+    evidence = old_task.get("todo_evidence")
+    if not isinstance(evidence, dict):
+        return False
+    if any(old_task.get(f) != new_task.get(f) for f in _CARRY_GUARD_FIELDS):
+        return False
+    if set(old_task.get("labels") or []) != set(new_task.get("labels") or []):
+        return False
+    new_task["todo_evidence"] = evidence
+    return True
+
+
+# -- Applying the ladder to a crawl result ------------------------------
+
+
+def apply_todo_ladder(
+    result: dict[str, Any],
+    *,
+    fetch_detail: Callable[[str], Any],
+    want_todo: bool,
+    pins: Iterable[str] = (),
+    done: Iterable[str] = (),
+    empty_pct: float = EMPTY_HOMEWORK_PCT,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Classify every task in *result* and keep the todo or the done side.
+
+    This is the one implementation behind ``tahuti list --todo/--completed``
+    and the MCP ``list_tasks(completed=...)`` filter, so the two cannot answer
+    differently for the same task.
+
+    *fetch_detail* takes a task link and returns a parsed detail page.  It is
+    called only for tasks the ladder cannot decide without evidence, and only
+    when the evidence the task carries is missing or stale (always, with
+    *refresh*).  Fresh evidence is written onto the task as ``todo_evidence``;
+    persisting it is the caller's job.  Each task gets its verdict under
+    ``"todo"``, and *result*'s sections are filtered in place.
+
+    Returns the meta block (``pins``, ``done``, ``evidence_fetched``,
+    ``kinds``).
+    """
+    pins = set(pins)
+    done = set(done)
+    fetched = 0
+    kinds: dict[str, int] = {}
+
+    for section in ("upcoming", "past", "overdue"):
+        if section not in result:
+            continue
+        kept = []
+        for task in result.get(section) or []:
+            evidence = task_evidence(task)
+            usable = evidence if (evidence_is_fresh(evidence) and not refresh) else {}
+            verdict = classify_task_todo(
+                task, pins=pins, done=done, empty_pct=empty_pct, evidence=usable
+            )
+            if verdict.needs_evidence and task.get("link"):
+                fetched += 1
+                fresh = evidence_from_detail(fetch_detail(task["link"]))
+                if fresh:
+                    task["todo_evidence"] = fresh
+                    verdict = classify_task_todo(
+                        task, pins=pins, done=done, empty_pct=empty_pct, evidence=fresh
+                    )
+            task["todo"] = verdict.as_dict()
+            if verdict.todo == want_todo:
+                kept.append(task)
+                if verdict.kind:
+                    kinds[verdict.kind] = kinds.get(verdict.kind, 0) + 1
+        result[section] = kept
+
+    return {
+        "pins": len(pins),
+        "done": len(done),
+        "evidence_fetched": fetched,
+        "kinds": kinds,
+    }

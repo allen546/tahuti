@@ -324,3 +324,121 @@ def test_todo_cli_rejects_a_bad_target_without_writing(tmp_path: Path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert not (tmp_path / "todo_state.json").exists()
+
+
+# -- evidence carry-over -------------------------------------------------
+
+
+def _hw(**extra):
+    task = {
+        "id": "1",
+        "title": "HW",
+        "due_date": "2026-12-01",
+        "link": "/student/classes/1/core_tasks/1",
+        "status": "not-submitted",
+        "grade_score": "11 / 23 pts",
+    }
+    task.update(extra)
+    return task
+
+
+def test_carry_copies_evidence_when_the_card_is_unchanged():
+    from tahuti.todo import carry_todo_evidence
+
+    new = _hw()
+    assert carry_todo_evidence(_hw(todo_evidence=OPEN), new) is True
+    assert new["todo_evidence"] == OPEN
+
+
+def test_carry_drops_evidence_when_the_card_changed():
+    from tahuti.todo import carry_todo_evidence
+
+    for change in (
+        {"grade_score": "20 / 23 pts"},
+        {"status": "submitted"},
+        {"labels": ["Summative"]},
+    ):
+        new = _hw(**change)
+        assert carry_todo_evidence(_hw(todo_evidence=OPEN), new) is False
+        assert "todo_evidence" not in new
+
+
+def test_carry_never_overwrites_evidence_the_new_task_has():
+    from tahuti.todo import carry_todo_evidence
+
+    new = _hw(todo_evidence=CLOSED)
+    assert carry_todo_evidence(_hw(todo_evidence=OPEN), new) is False
+    assert new["todo_evidence"] == CLOSED
+
+
+def _all_tasks(result):
+    return [t for s in ("upcoming", "past", "overdue") for t in result.get(s, [])]
+
+
+def test_fresh_crawl_merge_keeps_saved_evidence():
+    """A crawl rebuilds every task dict; the merge must keep todo_evidence.
+
+    Without the carry-over the 24 h evidence TTL was in practice the
+    snapshot's 15-minute TTL: every crawl dropped it and --todo re-fetched.
+    """
+    from tahuti.__main__ import merge_snapshot
+
+    old = {"crawled_at": "2026-12-10T08:00:00", "past": [_hw(todo_evidence=OPEN)]}
+    new = {"crawled_at": "2026-12-10T09:00:00", "past": [_hw()]}
+    (task,) = _all_tasks(merge_snapshot(old, new))
+    assert task["todo_evidence"] == OPEN
+
+    changed = {"crawled_at": "2026-12-10T09:00:00", "past": [_hw(status="submitted")]}
+    (task,) = _all_tasks(merge_snapshot(old, changed))
+    assert "todo_evidence" not in task
+
+
+def test_class_task_update_keeps_saved_evidence(tmp_path: Path):
+    from tahuti.__main__ import load_snapshot, save_snapshot, update_snapshot_with_class_tasks
+
+    path = tmp_path / "snapshot.json"
+    save_snapshot(path, {"upcoming": [], "overdue": [], "past": [_hw(todo_evidence=OPEN)]})
+    update_snapshot_with_class_tasks(path, [_hw()])
+    (task,) = _all_tasks(load_snapshot(path))
+    assert task["todo_evidence"] == OPEN
+
+
+# -- the shared ladder ----------------------------------------------------
+
+
+def test_apply_ladder_uses_fresh_evidence_without_fetching():
+    from tahuti.todo import apply_todo_ladder
+
+    calls = []
+    result = {"past": [_hw(todo_evidence=OPEN)]}
+    meta = apply_todo_ladder(result, fetch_detail=calls.append, want_todo=True)
+    assert calls == []
+    assert meta["evidence_fetched"] == 0
+    assert [t["todo"]["reason"] for t in result["past"]] == ["empty_homework_dropbox_open"]
+
+
+def test_apply_ladder_fetches_stale_evidence_and_writes_it_back():
+    from tahuti.todo import apply_todo_ladder
+
+    stale = dict(OPEN, checked_at=(datetime.now() - timedelta(days=2)).isoformat())
+    detail = dict(CLOSED)
+    result = {"past": [_hw(todo_evidence=stale)]}
+    meta = apply_todo_ladder(result, fetch_detail=lambda link: detail, want_todo=False)
+    assert meta["evidence_fetched"] == 1
+    (task,) = result["past"]
+    assert task["todo_evidence"]["dropbox_open"] is False
+    assert task["todo"]["reason"] == "empty_homework_paper"
+
+
+def test_apply_ladder_refresh_ignores_fresh_evidence():
+    from tahuti.todo import apply_todo_ladder
+
+    calls = []
+    result = {"past": [_hw(todo_evidence=OPEN)]}
+
+    def fetch(link):
+        calls.append(link)
+        return CLOSED
+
+    apply_todo_ladder(result, fetch_detail=fetch, want_todo=False, refresh=True)
+    assert calls == ["/student/classes/1/core_tasks/1"]

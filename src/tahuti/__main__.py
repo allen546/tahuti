@@ -96,13 +96,11 @@ from .formatters import error, ok, print_payload
 from .todo import (
     DONE_BUCKET,
     PIN_BUCKET,
-    classify_task_todo,
-    evidence_from_detail,
-    evidence_is_fresh,
+    apply_todo_ladder,
+    carry_todo_evidence,
     load_todo_state,
     save_todo_state,
     set_override,
-    task_evidence,
 )
 
 log = logging.getLogger(__name__)
@@ -483,6 +481,9 @@ def merge_snapshot(old: dict, new: dict, client=None, partial: bool = False) -> 
                             client.cache.invalidate(hint_url)
                             client.cache.invalidate(dropbox_url)
                             log.info("Task %s state changed; invalidated cached details.", task_id)
+                    # The crawl built `t` from scratch; keep the dropbox
+                    # evidence `list --todo` saved unless the card changed.
+                    carry_todo_evidence(old_t, t)
                 merged_map[tid] = t
 
     # Mark tasks in snapshot that were NOT in the new crawl as deleted from
@@ -577,6 +578,7 @@ def update_snapshot_with_class_tasks(
 
                 if not t.get("class_name") and old_t.get("class_name"):
                     t["class_name"] = old_t["class_name"]
+                carry_todo_evidence(old_t, t)
             merged_map[tid] = t
 
     reclassified = _reclassify_tasks(merged_map, now_ref=datetime.now())
@@ -806,57 +808,24 @@ def _apply_todo_filter(
     Returns the meta block reported under `meta.todo`.
     """
     todo_state = load_todo_state(config.todo_state_path(state))
-    pins = set(todo_state[PIN_BUCKET])
-    done = set(todo_state[DONE_BUCKET])
-    empty_pct = state.profile.empty_homework_pct
-    fetched = 0
-    kinds: dict[str, int] = {}
+    meta = apply_todo_ladder(
+        result,
+        fetch_detail=lambda link: client.get_task_detail(
+            link, from_hint=False, bypass_cache=refresh
+        ),
+        want_todo=want_todo,
+        pins=todo_state[PIN_BUCKET],
+        done=todo_state[DONE_BUCKET],
+        empty_pct=state.profile.empty_homework_pct,
+        refresh=refresh,
+    )
 
-    for section in ("upcoming", "past", "overdue"):
-        kept = []
-        for task in result.get(section, []):
-            evidence = task_evidence(task)
-            usable = evidence if (evidence_is_fresh(evidence) and not refresh) else {}
-            verdict = classify_task_todo(
-                task,
-                pins=pins,
-                done=done,
-                empty_pct=empty_pct,
-                evidence=usable,
-            )
-            if verdict.needs_evidence and task.get("link"):
-                detail = client.get_task_detail(
-                    task["link"], from_hint=False, bypass_cache=refresh
-                )
-                fetched += 1
-                fresh = evidence_from_detail(detail)
-                if fresh:
-                    task["todo_evidence"] = fresh
-                    verdict = classify_task_todo(
-                        task,
-                        pins=pins,
-                        done=done,
-                        empty_pct=empty_pct,
-                        evidence=fresh,
-                    )
-            task["todo"] = verdict.as_dict()
-            if verdict.todo == want_todo:
-                kept.append(task)
-                if verdict.kind:
-                    kinds[verdict.kind] = kinds.get(verdict.kind, 0) + 1
-        result[section] = kept
-
-    if fetched:
+    if meta["evidence_fetched"]:
         # `result` holds the same task dicts as `merged_result`, so the
         # evidence written above is what gets persisted here.
         save_snapshot(snapshot_path, merged_result)
 
-    return {
-        "pins": len(pins),
-        "done": len(done),
-        "evidence_fetched": fetched,
-        "kinds": kinds,
-    }
+    return meta
 
 
 def cmd_view(args) -> int:

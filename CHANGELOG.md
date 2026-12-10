@@ -41,6 +41,12 @@ never tagged); from `0.4.0` on, a date is the date of its `vX.Y.Z` git tag.
   now recorded only for an actual submission — an empty dropbox renders the same
   block, and reading it as "handed in" would have moved open-but-empty tasks out
   of `overdue`.
+- **MCP `list_tasks(completed=...)` uses the same todo ladder as
+  `tahuti list --todo/--completed`**, not the card-only rule, so the two can no
+  longer disagree about a task. It honours local pins and done marks, reuses the
+  dropbox evidence saved in the snapshot, writes any evidence it fetches back to
+  the snapshot, and reports the ladder's meta under `todo`. Both surfaces call
+  one shared function, `tahuti.todo.apply_todo_ladder`.
 
 ### Removed
 - **`--unsubmitted-baseline` and `defaults.unsubmitted_baseline`.** Replaced by
@@ -53,6 +59,12 @@ never tagged); from `0.4.0` on, a date is the date of its `vX.Y.Z` git tag.
   whole response cache, so a 190-page `--details` crawl paid for every request
   and kept none of it; the next run still served the old pages until their TTL
   ran out. Reads are now bypassed and writes kept.
+- **Saved dropbox evidence survives a fresh crawl.** The snapshot merge rebuilt
+  every task from the crawl and dropped `todo_evidence`, so the 24 h evidence
+  TTL was in practice the snapshot's 15-minute one and `--todo` re-fetched the
+  detail pages after every crawl. The merge (and the post-submit class update)
+  now carries the evidence over, unless the card's grade, status or labels
+  changed — the same signal that already invalidates the cached detail pages.
 - **Cached-replay tests skip a page they have no data for** instead of failing
   on the network circuit breaker, and the submit-refresh fixtures use relative
   due dates instead of hardcoded December ones that expired.

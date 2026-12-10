@@ -13,7 +13,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .auth import build_client, hub_client
 from .client import parse_task_url, task_id_from_target
-from .config import own_state_refusal, snapshot_path
+from .config import own_state_refusal, snapshot_path, todo_state_path
 from .exceptions import CommandError
 from .filters import (
     InvalidViewError,
@@ -24,6 +24,13 @@ from .filters import (
     summary_of,
 )
 from .notifications import MNNHubClient
+from .todo import (
+    DONE_BUCKET,
+    PIN_BUCKET,
+    apply_todo_ladder,
+    carry_todo_evidence,
+    load_todo_state,
+)
 
 log = logging.getLogger(__name__)
 
@@ -248,7 +255,7 @@ def list_tasks(
         submitted: Filter by submission status (True=submitted only, False=not submitted only)
         grade: Filter by specific grade letter or GPA (e.g. 'B', 'B-', '4.0')
         tag: Filter by label/tag query (supports 'a,b' OR and 'a+b' AND forms)
-        completed: Filter by completion status (True=completed only, False=todo only)
+        completed: Filter by the todo ladder, same as `tahuti list --todo/--completed` (True=completed only, False=todo only). Uses dropbox evidence and local pins/done; may fetch detail pages for undecided tasks
         details: Fetch task detail pages (slower, one request per task)
         pages: Max pages per view (default 10)
         school: School subdomain (e.g. "myschool")
@@ -313,17 +320,21 @@ def list_tasks(
     if subject:
         views = filter_result_by_subject(views, subject)
 
-    # `completed` folds the CLI's `--completed`/`--todo` pair into one tri-state,
-    # so callers keep the "completed only / todo only" semantics rather than
-    # having to know which helper to reach for.
     views = filter_result_by_status(
         views,
         graded=graded,
         submitted=submitted,
         grade=grade,
         tag=tag,
-        completed=completed,
     )
+
+    # `completed` folds the CLI's `--completed`/`--todo` pair into one tri-state.
+    # It runs the same todo ladder as `tahuti list --todo` (card + dropbox
+    # evidence + local pins/done), not the card-only `is_task_completed`, which
+    # cannot see an empty homework scored 50% or an open dropbox.
+    todo_meta = None
+    if completed is not None:
+        todo_meta = _apply_todo_ladder(_state, client, views, want_todo=not completed)
 
     upcoming = views["upcoming"]
     past = views["past"]
@@ -339,8 +350,63 @@ def list_tasks(
         "overdue": overdue,
         "summary": summary_of({"upcoming": upcoming, "past": past, "overdue": overdue}),
     }
+    if todo_meta is not None:
+        result["todo"] = todo_meta
 
     return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+def _apply_todo_ladder(state, client, views: dict, *, want_todo: bool) -> dict:
+    """Run :func:`tahuti.todo.apply_todo_ladder` over a fresh crawl.
+
+    The CLI reads its tasks out of the snapshot, so they already carry the
+    dropbox evidence an earlier run saved.  This tool crawls from scratch, so
+    the evidence is first carried over from the snapshot (same rule as the
+    snapshot merge), and any evidence fetched here is written back to it.
+    Without both halves every MCP call would re-fetch every undecided task's
+    detail page.
+    """
+    from .__main__ import load_snapshot, save_snapshot
+
+    snap_path = _snapshot_path_for(state)
+    snapshot = load_snapshot(snap_path)
+    stored = {
+        t.get("id"): t
+        for section in ("upcoming", "past", "overdue")
+        for t in snapshot.get(section, [])
+        if t.get("id")
+    }
+    for section in ("upcoming", "past", "overdue"):
+        for task in views.get(section) or []:
+            old = stored.get(task.get("id"))
+            if old is not None:
+                carry_todo_evidence(old, task)
+
+    todo_state = load_todo_state(todo_state_path(state))
+    meta = apply_todo_ladder(
+        views,
+        fetch_detail=lambda link: client.get_task_detail(link, from_hint=False),
+        want_todo=want_todo,
+        pins=todo_state[PIN_BUCKET],
+        done=todo_state[DONE_BUCKET],
+        empty_pct=state.profile.empty_homework_pct,
+    )
+
+    if meta["evidence_fetched"]:
+        # Write back only onto tasks the snapshot already holds: inventing
+        # snapshot entries here would bypass the merge's deletion bookkeeping.
+        changed = False
+        for section in ("upcoming", "past", "overdue"):
+            for task in views.get(section) or []:
+                old = stored.get(task.get("id"))
+                evidence = task.get("todo_evidence")
+                if old is not None and evidence and old.get("todo_evidence") != evidence:
+                    old["todo_evidence"] = evidence
+                    changed = True
+        if changed:
+            save_snapshot(snap_path, snapshot)
+
+    return meta
 
 
 def _snapshot_path_for(state) -> Path:

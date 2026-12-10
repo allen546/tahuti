@@ -52,11 +52,15 @@ from tahuti.mcp_server import (
 
 
 @pytest.fixture()
-def mock_build_client():
+def mock_build_client(tmp_path):
     """Patch auth.build_client for MCP tool tests."""
     with patch("tahuti.mcp_server.build_client") as mock:
         mock_state = MagicMock()
         mock_state.active_profile = "default"
+        # Real paths and a real percentage: the todo ladder reads the snapshot,
+        # todo_state.json and empty_homework_pct off the state.
+        mock_state.config_path = tmp_path / "config.json"
+        mock_state.profile.empty_homework_pct = 50.0
         mock_client = MagicMock()
         mock_client.domain = "managebac.cn"
         mock_client.school = "myschool"
@@ -335,6 +339,98 @@ class TestListTasksTool:
         data = json.loads(list_tasks(**filter_kwargs))
         assert [t["id"] for t in data["upcoming"]] == expected_ids
         assert data["summary"]["total_count"] == len(expected_ids)
+
+
+class TestListTasksTodoLadder:
+    """`list_tasks(completed=...)` runs the same ladder as `tahuti list --todo`."""
+
+    @staticmethod
+    def _crawl(**sections):
+        base = {"upcoming": [], "past": [], "overdue": []}
+        base.update(sections)
+        return base
+
+    @staticmethod
+    def _hw(**extra):
+        task = {
+            "id": "7",
+            "title": "HW",
+            "class_name": "Math HL",
+            "due_date": "2026-12-01",
+            "link": "/student/classes/1/core_tasks/7",
+            "status": "not-submitted",
+            "grade_score": "11 / 23 pts",
+        }
+        task.update(extra)
+        return task
+
+    @staticmethod
+    def _evidence(open_: bool) -> dict:
+        from datetime import datetime
+
+        return {
+            "files": 0,
+            "dropbox_open": open_,
+            "late_allowed": open_,
+            "checked_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    def test_empty_homework_with_open_dropbox_is_todo(self, mock_build_client, tmp_path):
+        """The card-only rule called 11/23 graded; the ladder calls it todo."""
+        from tahuti.__main__ import save_snapshot
+
+        mock, mock_client = mock_build_client
+        save_snapshot(
+            tmp_path / "snapshot.json",
+            {"past": [self._hw(todo_evidence=self._evidence(True))]},
+        )
+        mock_client.crawl_all.return_value = self._crawl(past=[self._hw()])
+
+        data = json.loads(list_tasks(completed=False))
+        assert [t["id"] for t in data["past"]] == ["7"]
+        assert data["past"][0]["todo"]["reason"] == "empty_homework_dropbox_open"
+        assert data["todo"]["evidence_fetched"] == 0
+        mock_client.get_task_detail.assert_not_called()
+
+    def test_fetched_evidence_is_written_back_to_the_snapshot(
+        self, mock_build_client, tmp_path
+    ):
+        from tahuti.__main__ import load_snapshot, save_snapshot
+
+        mock, mock_client = mock_build_client
+        save_snapshot(tmp_path / "snapshot.json", {"past": [self._hw()]})
+        mock_client.crawl_all.return_value = self._crawl(past=[self._hw()])
+        mock_client.get_task_detail.return_value = self._evidence(False)
+
+        data = json.loads(list_tasks(completed=True))
+        assert [t["todo"]["reason"] for t in data["past"]] == ["empty_homework_paper"]
+        assert data["todo"]["evidence_fetched"] == 1
+        mock_client.get_task_detail.assert_called_once_with(
+            "/student/classes/1/core_tasks/7", from_hint=False
+        )
+        (stored,) = load_snapshot(tmp_path / "snapshot.json")["past"]
+        assert stored["todo_evidence"]["dropbox_open"] is False
+
+    def test_local_pins_apply(self, mock_build_client, tmp_path):
+        from tahuti.todo import empty_todo_state, save_todo_state, set_override
+
+        mock, mock_client = mock_build_client
+        state = empty_todo_state()
+        set_override(state, "pins", "7", True)
+        save_todo_state(tmp_path / "todo_state.json", state)
+        mock_client.crawl_all.return_value = self._crawl(
+            past=[self._hw(status="submitted", grade_score="23 / 23 pts")]
+        )
+
+        data = json.loads(list_tasks(completed=False))
+        assert [t["todo"]["reason"] for t in data["past"]] == ["pinned"]
+
+    def test_no_completed_filter_means_no_ladder(self, mock_build_client):
+        mock, mock_client = mock_build_client
+        mock_client.crawl_all.return_value = self._crawl(past=[self._hw()])
+        data = json.loads(list_tasks())
+        assert "todo" not in data
+        mock_client.get_task_detail.assert_not_called()
 
 
 class TestViewTaskTool:
