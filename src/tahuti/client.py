@@ -527,6 +527,50 @@ def _is_submit_control(el) -> bool:
     return any(kw in text for kw in _SUBMIT_CONTROL_KEYWORDS)
 
 
+# Wording of the control that opens a task's dropbox for upload.
+_DROPBOX_UPLOAD_RE = re.compile(r"upload submission|submit coursework", re.I)
+
+# The banner ManageBac shows once a deadline has passed.  It does not close the
+# dropbox — it says a new upload will be marked late — so it is evidence that a
+# late resubmission is still possible, which is the whole point of --todo.
+_LATE_BANNER_RE = re.compile(r"deadline has passed", re.I)
+
+# A student submission row on a task detail page.  Teacher attachments are
+# /attachments/<base64> links in the Task Details block and never carry an asset
+# id, so counting these rows counts submissions and nothing else.
+_ASSET_ROW_RE = re.compile(r"^asset_")
+
+
+def _dropbox_evidence(scope) -> dict:
+    """Read the dropbox facts off a task detail page.
+
+    Returns three fields the card cannot supply:
+
+    * ``files`` — student submissions already uploaded (rows whose id starts
+      with ``asset_``, which live only inside the Dropbox block);
+    * ``dropbox_open`` — whether an upload control is still offered;
+    * ``late_allowed`` — whether the passed-deadline banner is present.
+
+    All three are read from *scope*, which callers set to the page's main
+    content so site chrome cannot supply a match.
+    """
+    asset_ids = {
+        tr.get("id")
+        for tr in scope.find_all("tr")
+        if _ASSET_ROW_RE.match(str(tr.get("id") or ""))
+    }
+    text = scope.get_text(" ", strip=True)
+    dropbox_open = bool(
+        scope.find("a", href=re.compile(r"/core_tasks/\d+/dropbox\b"))
+        or _DROPBOX_UPLOAD_RE.search(text)
+    )
+    return {
+        "files": len(asset_ids),
+        "dropbox_open": dropbox_open,
+        "late_allowed": bool(_LATE_BANNER_RE.search(text)),
+    }
+
+
 def _tile_score_variant(score_div) -> str | None:
     """Return a tasks-list tile's ``f-task-score--<variant>`` modifier, if any.
 
@@ -2474,9 +2518,23 @@ class ManageBacClient:
             detail["labels"] = labels
 
         if not from_hint:
+            # Dropbox evidence, read here because only the real detail page
+            # carries it — the hint page has neither the upload control nor the
+            # submission rows.
+            evidence = _dropbox_evidence(main_content)
+            detail["files"] = evidence["files"]
+            detail["dropbox_open"] = evidence["dropbox_open"]
+            detail["late_allowed"] = evidence["late_allowed"]
+            detail["checked_at"] = datetime.now().isoformat(timespec="seconds")
+
             dropbox = main_content.find(class_=re.compile(r"dropbox|submission|coursework"))
             submission_text = self._text_from_block(dropbox)
-            if submission_text:
+            # Only an actual submission is recorded as one.  An empty dropbox
+            # renders the same block ("No Dropbox Submissions"), and
+            # task_status.get_submission_status reads detail["submission"] as
+            # "this was handed in" — which would report every open-but-empty
+            # dropbox as submitted, and move those tasks out of overdue.
+            if submission_text and evidence["files"] > 0:
                 detail["submission"] = submission_text
 
             comments = []
@@ -2851,9 +2909,12 @@ class ManageBacClient:
 
         if fetch_details:
             items = [t for t in upcoming + past + overdue if t.get("link")]
-            log.info("Fetching details for %d tasks via /hint...", len(items))
+            # The real detail page, not the /hint popover: the hint page carries
+            # no dropbox block, so it can answer neither "is the dropbox still
+            # open" nor "are there files in it" — the two questions --todo asks.
+            log.info("Fetching detail pages for %d tasks...", len(items))
             for i, task in enumerate(items):
-                detail = self.get_task_detail(task["link"], from_hint=True)
+                detail = self.get_task_detail(task["link"], from_hint=False)
                 if detail:
                     task["detail"] = detail
                 if (i + 1) % 5 == 0:

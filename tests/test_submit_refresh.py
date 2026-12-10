@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,19 @@ from tahuti.__main__ import (
     cmd_list,
     build_parser,
 )
+
+
+def _due_in(days: int, hour: int = 10, minute: int = 0) -> str:
+    """A ManageBac-style due date *days* from now.
+
+    These fixtures used to hardcode "Dec 1" / "Dec 13".  The moment the clock
+    passed them, ``update_snapshot_with_class_tasks`` reclassified every task out
+    of ``upcoming`` and the lookups below raised StopIteration — a test that
+    failed on a calendar date rather than on a regression.  Relative dates keep
+    it about the merge.
+    """
+    when = datetime.now() + timedelta(days=days)
+    return f"{when.strftime('%b')} {when.day}, {when.strftime('%I:%M %p')}"
 
 
 def test_invalidate_task_cache(tmp_path: Path):
@@ -177,7 +191,7 @@ def test_update_snapshot_with_class_tasks(tmp_path: Path):
                 "id": "1",
                 "title": "Task 1",
                 "class_name": "Math",
-                "due_date": "Dec 1, 10:00 AM",
+                "due_date": _due_in(1),
                 "status": "not-submitted",
                 "has_submit_button": True,
                 "labels": ["Pending"],
@@ -186,7 +200,7 @@ def test_update_snapshot_with_class_tasks(tmp_path: Path):
                 "id": "2",
                 "title": "Task 2",
                 "class_name": "Physics",
-                "due_date": "Dec 2, 10:00 AM",
+                "due_date": _due_in(2),
                 "status": "not-submitted",
                 "has_submit_button": True,
                 "labels": ["Pending"],
@@ -203,7 +217,7 @@ def test_update_snapshot_with_class_tasks(tmp_path: Path):
             "id": "2",
             "title": "Task 2",
             "class_name": "Physics",
-            "due_date": "Dec 2, 10:00 AM",
+            "due_date": _due_in(2),
             "status": "submitted",
             "has_submit_button": False,
             "labels": ["Submitted"],
@@ -212,7 +226,7 @@ def test_update_snapshot_with_class_tasks(tmp_path: Path):
             "id": "3",
             "title": "Task 3",
             "class_name": "Physics",
-            "due_date": "Dec 5, 10:00 AM",
+            "due_date": _due_in(5),
             "status": "not-submitted",
             "has_submit_button": True,
             "labels": ["Pending"],
@@ -256,7 +270,7 @@ def test_cmd_submit_eager_refresh_end_to_end(tmp_path: Path, capsys):
                 "id": "1000021",
                 "title": "kinematics classwork1",
                 "class_name": "AP Physics 1",
-                "due_date": "Dec 13, 5:55 PM",
+                "due_date": _due_in(3, 5, 55),
                 "link": "https://demo-school.managebac.cn/student/classes/1000001/core_tasks/1000099",
                 "status": "not-submitted",
                 "has_submit_button": True,
@@ -294,7 +308,7 @@ def test_cmd_submit_eager_refresh_end_to_end(tmp_path: Path, capsys):
             "id": "1000021",
             "title": "kinematics classwork1",
             "class_name": "AP Physics 1",
-            "due_date": "Dec 13, 5:55 PM",
+            "due_date": _due_in(3, 5, 55),
             "link": "https://demo-school.managebac.cn/student/classes/1000001/core_tasks/1000099",
             "status": "submitted",
             "has_submit_button": False,
@@ -332,7 +346,7 @@ def test_cmd_submit_eager_refresh_end_to_end(tmp_path: Path, capsys):
                 "id": "1000021",
                 "title": "kinematics classwork1",
                 "class_name": "AP Physics 1",
-                "due_date": "Dec 13, 5:55 PM",
+                "due_date": _due_in(3, 5, 55),
                 "link": "https://demo-school.managebac.cn/student/classes/1000001/core_tasks/1000099",
                 "status": "submitted",
                 "has_submit_button": False,

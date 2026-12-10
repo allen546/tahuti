@@ -56,7 +56,6 @@ from . import config
 from . import keychain
 from .config import (
     SNAPSHOT_FILENAME,
-    _coerce_unsubmitted_baseline,
     clear_creds,
     clear_session,
     config_dir,
@@ -94,7 +93,17 @@ from .filters import (
     summary_of,
 )
 from .formatters import error, ok, print_payload
-from .task_status import unsubmitted_baseline_context
+from .todo import (
+    DONE_BUCKET,
+    PIN_BUCKET,
+    classify_task_todo,
+    evidence_from_detail,
+    evidence_is_fresh,
+    load_todo_state,
+    save_todo_state,
+    set_override,
+    task_evidence,
+)
 
 log = logging.getLogger(__name__)
 
@@ -708,79 +717,146 @@ def cmd_list(args) -> int:
         "overdue": [t for t in merged_result.get("overdue", []) if show_deleted or not t.get("deleted_from_server")]
     }
 
-    baseline = _coerce_unsubmitted_baseline(getattr(args, "unsubmitted_baseline", None))
-    if baseline is None:
-        baseline = _coerce_unsubmitted_baseline(
-            getattr(state.profile, "unsubmitted_baseline", None)
+    if subject:
+        result = filter_result_by_subject(result, subject)
+
+    # Apply status and tag filters (graded, submitted, grade, tag).  --todo and
+    # --completed are *not* handled here: they ask a question the card cannot
+    # answer, so they run the todo ladder below instead of is_task_completed.
+    if (
+        args.graded is not None
+        or args.submitted is not None
+        or args.grade is not None
+        or args.tag is not None
+    ):
+        result = filter_result_by_status(
+            result,
+            graded=args.graded,
+            submitted=args.submitted,
+            grade=args.grade,
+            tag=args.tag,
         )
 
-    with unsubmitted_baseline_context(baseline):
-        if baseline is not None:
-            all_tasks = result["upcoming"] + result["past"] + result["overdue"]
-            reclassified = _reclassify_tasks(all_tasks)
-            result["upcoming"] = reclassified["upcoming"]
-            result["past"] = reclassified["past"]
-            result["overdue"] = reclassified["overdue"]
+    todo_meta = None
+    if args.todo or args.completed:
+        todo_meta = _apply_todo_filter(
+            result,
+            state=state,
+            client=client,
+            snapshot_path=snapshot_path,
+            merged_result=merged_result,
+            want_todo=bool(args.todo),
+            refresh=bool(args.refresh),
+        )
 
-        if subject:
-            result = filter_result_by_subject(result, subject)
-
-        # Apply status and tag filters (graded, submitted, grade, tag, completed)
-        completed_val = None
-        if args.completed:
-            completed_val = True
-        elif args.todo:
-            completed_val = False
-
-        if (
-            args.graded is not None
-            or args.submitted is not None
-            or args.grade is not None
-            or args.tag is not None
-            or completed_val is not None
-        ):
-            result = filter_result_by_status(
-                result,
-                graded=args.graded,
-                submitted=args.submitted,
-                grade=args.grade,
-                tag=args.tag,
-                completed=completed_val,
-            )
-
-        views = result_views(result, view)
-        summary = summary_of(views)
-        payload = ok(
-            "list",
-            state.active_profile,
-            {
-                "meta": {
-                    "student_name": result["student_name"],
-                    "school": result["school"],
-                    "domain": client.domain,
-                    "base_url": result["base_url"],
-                    "crawled_at": result["crawled_at"],
-                    "view": view,
-                    "subject_filter": subject,
-                    "graded_filter": args.graded,
-                    "submitted_filter": args.submitted,
-                    "grade_filter": args.grade,
-                    "tag_filter": args.tag,
-                    "todo_filter": args.todo,
-                    "completed_filter": args.completed,
-                    "unsubmitted_baseline": baseline,
-                    # Truthful: a payload served from the cached snapshot was not
-                    # detail-enriched by *this* run, so claiming `details: true`
-                    # there told consumers a detail fetch happened when none did.
-                    "details": bool(details) and not use_cached_snapshot,
-                    "snapshot_source": "cache" if use_cached_snapshot else "crawl",
-                },
-                "summary": summary,
-                "tasks": views,
+    views = result_views(result, view)
+    summary = summary_of(views)
+    payload = ok(
+        "list",
+        state.active_profile,
+        {
+            "meta": {
+                "student_name": result["student_name"],
+                "school": result["school"],
+                "domain": client.domain,
+                "base_url": result["base_url"],
+                "crawled_at": result["crawled_at"],
+                "view": view,
+                "subject_filter": subject,
+                "graded_filter": args.graded,
+                "submitted_filter": args.submitted,
+                "grade_filter": args.grade,
+                "tag_filter": args.tag,
+                "todo_filter": args.todo,
+                "completed_filter": args.completed,
+                "empty_homework_pct": state.profile.empty_homework_pct,
+                "todo": todo_meta,
+                # Truthful: a payload served from the cached snapshot was not
+                # detail-enriched by *this* run, so claiming `details: true`
+                # there told consumers a detail fetch happened when none did.
+                "details": bool(details) and not use_cached_snapshot,
+                "snapshot_source": "cache" if use_cached_snapshot else "crawl",
             },
-        )
-        print_payload(payload, args.output, args.format)
+            "summary": summary,
+            "tasks": views,
+        },
+    )
+    print_payload(payload, args.output, args.format)
     return 0
+
+
+def _apply_todo_filter(
+    result: dict,
+    *,
+    state,
+    client,
+    snapshot_path: Path,
+    merged_result: dict,
+    want_todo: bool,
+    refresh: bool,
+) -> dict:
+    """Classify every task along the todo ladder and keep one side of it.
+
+    Evidence is fetched only for the tasks the ladder cannot decide from the
+    card alone, and only when what the snapshot already carries is missing or
+    stale — a steady-state run costs no requests at all.  Fresh evidence is
+    written back onto the task (and so into the snapshot), which is what makes
+    the next run free.
+
+    Returns the meta block reported under `meta.todo`.
+    """
+    todo_state = load_todo_state(config.todo_state_path(state))
+    pins = set(todo_state[PIN_BUCKET])
+    done = set(todo_state[DONE_BUCKET])
+    empty_pct = state.profile.empty_homework_pct
+    fetched = 0
+    kinds: dict[str, int] = {}
+
+    for section in ("upcoming", "past", "overdue"):
+        kept = []
+        for task in result.get(section, []):
+            evidence = task_evidence(task)
+            usable = evidence if (evidence_is_fresh(evidence) and not refresh) else {}
+            verdict = classify_task_todo(
+                task,
+                pins=pins,
+                done=done,
+                empty_pct=empty_pct,
+                evidence=usable,
+            )
+            if verdict.needs_evidence and task.get("link"):
+                detail = client.get_task_detail(
+                    task["link"], from_hint=False, bypass_cache=refresh
+                )
+                fetched += 1
+                fresh = evidence_from_detail(detail)
+                if fresh:
+                    task["todo_evidence"] = fresh
+                    verdict = classify_task_todo(
+                        task,
+                        pins=pins,
+                        done=done,
+                        empty_pct=empty_pct,
+                        evidence=fresh,
+                    )
+            task["todo"] = verdict.as_dict()
+            if verdict.todo == want_todo:
+                kept.append(task)
+                if verdict.kind:
+                    kinds[verdict.kind] = kinds.get(verdict.kind, 0) + 1
+        result[section] = kept
+
+    if fetched:
+        # `result` holds the same task dicts as `merged_result`, so the
+        # evidence written above is what gets persisted here.
+        save_snapshot(snapshot_path, merged_result)
+
+    return {
+        "pins": len(pins),
+        "done": len(done),
+        "evidence_fetched": fetched,
+        "kinds": kinds,
+    }
 
 
 def cmd_view(args) -> int:
@@ -899,19 +975,12 @@ def cmd_view(args) -> int:
     if feedback is not None:
         view_data["feedback"] = feedback
 
-    baseline = _coerce_unsubmitted_baseline(getattr(args, "unsubmitted_baseline", None))
-    if baseline is None:
-        baseline = _coerce_unsubmitted_baseline(
-            getattr(state.profile, "unsubmitted_baseline", None)
-        )
-
     payload = ok(
         "view",
         state.active_profile,
         view_data,
     )
-    with unsubmitted_baseline_context(baseline):
-        print_payload(payload, args.output, args.format)
+    print_payload(payload, args.output, args.format)
     return 0
 
 
@@ -1793,6 +1862,69 @@ def cmd_grades(args) -> int:
     return 0
 
 
+def cmd_todo(args) -> int:
+    """Manage the local todo overrides: pins and done marks.
+
+    Deliberately offline.  These are local opinions about tasks — "I want to
+    resubmit this one anyway", "this paper homework was handed in by hand" —
+    and writing one must not require a login, a network round trip or a fresh
+    crawl.  Every target is validated before anything is written, so a typo in
+    the third id cannot leave the first two applied.
+    """
+    state = load_state(
+        getattr(args, "profile", None),
+        getattr(args, "config", None),
+        getattr(args, "session_file", None),
+    )
+    path = config.todo_state_path(state)
+    data = load_todo_state(path)
+    action = args.todo_command
+
+    if action == "show":
+        payload = ok(
+            "todo.show",
+            state.active_profile,
+            {"path": str(path), PIN_BUCKET: data[PIN_BUCKET], DONE_BUCKET: data[DONE_BUCKET]},
+        )
+        print_payload(payload, args.output, args.format)
+        return EXIT_OK
+
+    bucket, turn_on = {
+        "pin": (PIN_BUCKET, True),
+        "unpin": (PIN_BUCKET, False),
+        "done": (DONE_BUCKET, True),
+        "undone": (DONE_BUCKET, False),
+    }[action]
+
+    resolved: list[str] = []
+    for target in args.task_ids:
+        try:
+            resolved.append(task_id_from_target(target))
+        except CommandError as exc:
+            payload = error("todo", exc.code, exc.message)
+            print_payload(payload, args.output, args.format)
+            return EXIT_FAILURE
+
+    changed = [tid for tid in resolved if set_override(data, bucket, tid, turn_on)]
+    if changed:
+        save_todo_state(path, data)
+
+    payload = ok(
+        "todo",
+        state.active_profile,
+        {
+            "action": action,
+            "path": str(path),
+            "changed": changed,
+            "unchanged": [tid for tid in resolved if tid not in changed],
+            PIN_BUCKET: data[PIN_BUCKET],
+            DONE_BUCKET: data[DONE_BUCKET],
+        },
+    )
+    print_payload(payload, args.output, args.format)
+    return EXIT_OK
+
+
 # ── CLI parser ──────────────────────────────────────────────────────────
 
 
@@ -1973,12 +2105,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include tasks that were deleted from the server",
     )
-    list_parser.add_argument(
-        "--unsubmitted-baseline",
-        type=float,
-        default=None,
-        help="Percentage threshold (0-100): scores <= baseline count as unsubmitted/todo (overrides config defaults.unsubmitted_baseline)",
-    )
     list_parser.set_defaults(func=cmd_list)
 
     view = subparsers.add_parser("view", help="View one task in detail")
@@ -1997,12 +2123,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--feedback",
         action="store_true",
         help="Fetch teacher feedback for this task",
-    )
-    view.add_argument(
-        "--unsubmitted-baseline",
-        type=float,
-        default=None,
-        help="Percentage threshold (0-100): scores <= baseline count as unsubmitted/todo (overrides config defaults.unsubmitted_baseline)",
     )
     view.set_defaults(func=cmd_view)
 
@@ -2352,6 +2472,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grades_p.set_defaults(func=cmd_grades)
 
+    todo_p = subparsers.add_parser(
+        "todo", help="Manage local todo overrides (pin / done)"
+    )
+    todo_sub = todo_p.add_subparsers(dest="todo_command", required=True)
+
+    def add_todo_flags(sub) -> None:
+        # On the leaf subcommands, not on "todo" itself: argparse only accepts
+        # an option after the subcommand that declares it, and every other
+        # command here takes its flags the same way.  No auth flags on purpose —
+        # this command only reads and writes a local file, and offering
+        # --password/--cookie would imply a login it never performs.
+        sub.add_argument("--config", help="Path to config JSON")
+        sub.add_argument("--session-file", help="Path to session JSON")
+        sub.add_argument("--profile", help="Profile name")
+        sub.add_argument("--output", "-o", help="Write output to file")
+        sub.add_argument(
+            "--format",
+            choices=["pretty", "json"],
+            default=None,
+            help="Output format (default: pretty for TTY, json otherwise)",
+        )
+
+    for name, help_text in (
+        ("pin", "Always show these tasks as todo (overrides every other rule)"),
+        ("unpin", "Remove a pin"),
+        ("done", "Mark these tasks done locally (paper homework handed in by hand)"),
+        ("undone", "Remove a local done mark"),
+    ):
+        sub = todo_sub.add_parser(name, help=help_text)
+        sub.add_argument(
+            "task_ids", nargs="+", metavar="TASK", help="Task id or task URL"
+        )
+        add_todo_flags(sub)
+    add_todo_flags(todo_sub.add_parser("show", help="Print the current overrides"))
+    todo_p.set_defaults(func=cmd_todo)
+
     return parser
 
 
@@ -2369,7 +2525,7 @@ def main(argv: list[str] | None = None) -> None:
     warn_on_weak_permissions()
     try:
         # The handler's return value is the exit status, and `SystemExit(None)`
-        # would be a silent 0 — so every handler must return an int. All 22 do;
+        # would be a silent 0 — so every handler must return an int. All 23 do;
         # `tests/test_exit_codes.py` covers the dispatch itself.
         raise SystemExit(args.func(args))
     except KeyboardInterrupt:

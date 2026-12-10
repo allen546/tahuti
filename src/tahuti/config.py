@@ -24,6 +24,13 @@ COOKIE_ENV = "MANAGEBAC_COOKIE"
 # agree, so the duplication cannot drift unnoticed.
 DEFAULT_CACHE_TTL = 900
 
+# The share of the maximum score the school awards for an empty homework.  The
+# classifier floors it (11 / 23 and 4 / 9 are both floor(50%), not a rounded
+# 50%), so this is a percentage of the maximum, never a percentage the task
+# happens to display.  Declared here rather than imported from .todo because
+# .todo imports this module for the state-file writer.
+DEFAULT_EMPTY_HOMEWORK_PCT = 50.0
+
 # The pre-rename spellings. Kept as deprecated fallbacks for exactly the reason
 # the `mb` command alias survived the rename: a working setup must not break
 # because a variable changed its name. The new name wins when both are set, so
@@ -72,14 +79,21 @@ def _coerce_cache_ttl(value: object) -> int:
     return int(value)
 
 
-def _coerce_unsubmitted_baseline(value: object) -> float | None:
-    """Return *value* as a 0-100 percentage baseline, or None if unset/invalid."""
+def _coerce_empty_homework_pct(value: object) -> float:
+    """Return *value* as the empty-homework percentage, or the default.
+
+    Unlike the retired ``unsubmitted_baseline`` — where "unset" and "invalid"
+    both meant None — this one always has an answer: the school awards a fixed
+    share of the maximum for an empty homework, so "no opinion" is not a state
+    the classifier can act on.  Anything unusable falls back to the default
+    rather than disabling the signature.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
+        return DEFAULT_EMPTY_HOMEWORK_PCT
     val = float(value)
-    if 0.0 <= val <= 100.0:
+    if 0.0 < val <= 100.0:
         return val
-    return None
+    return DEFAULT_EMPTY_HOMEWORK_PCT
 
 
 def _as_dict(value: Any) -> dict:
@@ -109,7 +123,7 @@ class ProfileConfig:
     default_details: bool = False
     default_format: str = "pretty"
     default_cache_ttl: int = DEFAULT_CACHE_TTL
-    unsubmitted_baseline: float | None = None
+    empty_homework_pct: float = DEFAULT_EMPTY_HOMEWORK_PCT
 
 
 @dataclass
@@ -279,7 +293,7 @@ def load_state(
         default_details=defaults.get("details", False),
         default_format=defaults.get("format", "pretty"),
         default_cache_ttl=_coerce_cache_ttl(defaults.get("cache_ttl")),
-        unsubmitted_baseline=_coerce_unsubmitted_baseline(defaults.get("unsubmitted_baseline")),
+        empty_homework_pct=_coerce_empty_homework_pct(defaults.get("empty_homework_pct")),
     )
     session = SessionConfig(
         name=active_profile,
@@ -311,8 +325,8 @@ def save_profile(state: AppState) -> None:
         "format": state.profile.default_format,
         "cache_ttl": state.profile.default_cache_ttl,
     }
-    if state.profile.unsubmitted_baseline is not None:
-        defaults_dict["unsubmitted_baseline"] = state.profile.unsubmitted_baseline
+    if state.profile.empty_homework_pct != DEFAULT_EMPTY_HOMEWORK_PCT:
+        defaults_dict["empty_homework_pct"] = state.profile.empty_homework_pct
     config_data.update({
         "version": 1,
         "school": state.profile.school,
@@ -474,6 +488,10 @@ def warn_on_weak_permissions(stream=None) -> list[str]:
 #: ``config_dir()``, because ``MB_CRAWLER_CONFIG`` can move the whole set.
 SNAPSHOT_FILENAME = "snapshot.json"
 
+#: Local todo overrides (pins / done), beside the config file for the same
+#: reason the snapshot is: ``MB_CRAWLER_CONFIG`` can move the whole set.
+TODO_STATE_FILENAME = "todo_state.json"
+
 
 def snapshot_path(state) -> Path:
     """Return the snapshot file belonging to *state*'s config directory.
@@ -494,6 +512,18 @@ def snapshot_path(state) -> Path:
     longer exists, which reads as an empty snapshot rather than as an error.
     """
     return state.config_path.parent / SNAPSHOT_FILENAME
+
+
+def todo_state_path(state) -> Path:
+    """Return the todo-override file belonging to *state*'s config directory.
+
+    Same rule as :func:snapshot_path, and for the same reason: an override
+    written under one ``--config`` must not be read back under another.  It is
+    deliberately not part of :func:own_state_locations — it holds task ids and
+    timestamps, no credential, session or cached page — so refusing to upload it
+    would only make ``submit`` reject a file nobody would ever submit.
+    """
+    return state.config_path.parent / TODO_STATE_FILENAME
 
 
 def _as_path(value: object) -> Path | None:

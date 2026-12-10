@@ -8,6 +8,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Dates for `0.3.0` and earlier are derived from git history (those releases were
 never tagged); from `0.4.0` on, a date is the date of its `vX.Y.Z` git tag.
 
+## [0.7.0] - 2026-12-10
+
+### Added
+- **`--todo` reads dropbox evidence instead of guessing from the task card.**
+  The card cannot answer "is this still work for me?": a task that is already
+  submitted *and* scored was never todo, which is exactly the case where a late
+  resubmission is wanted, and an empty homework scored 50% looks graded. The new
+  ladder in `src/tahuti/todo.py` combines the card (submission badge, grade
+  string), the real detail page (`files` already uploaded, whether an upload
+  control is still offered, whether a late upload is allowed) and local
+  overrides. Each todo carries a `kind` — `dropbox`, `paper` or `unknown` — and
+  a machine-readable `reason`.
+- **Empty-homework signature.** The school awards floor(50% × max) for an empty
+  homework (11 / 23 and 4 / 9 are both floor, not a rounded 50%). A task scoring
+  exactly that is not treated as graded: it falls through to the dropbox
+  evidence and stays todo while the dropbox is open. The threshold is
+  `defaults.empty_homework_pct` (default 50).
+- **`tahuti todo pin|unpin|done|undone|show`.** Local overrides in
+  `todo_state.json`, beside the config file. Pinning forces a task into todo
+  (the only way to say "I want to resubmit this anyway"); `done` forces it out,
+  which is how paper homework handed in by hand is absorbed rather than guessed
+  at. The command is offline — no login, no crawl.
+- **Evidence is cached on the task.** Fresh evidence is written back into the
+  snapshot (24 h TTL, bypassed by `--refresh`), so a steady-state `--todo` run
+  costs no requests.
+
+### Changed
+- **`--details` fetches the real task detail page**, not the `/hint` popover.
+  The hint page carries no dropbox block, so it can answer neither "is the
+  dropbox still open" nor "are there files in it". `detail["submission"]` is
+  now recorded only for an actual submission — an empty dropbox renders the same
+  block, and reading it as "handed in" would have moved open-but-empty tasks out
+  of `overdue`.
+
+### Removed
+- **`--unsubmitted-baseline` and `defaults.unsubmitted_baseline`.** Replaced by
+  the empty-homework signature. The timeline classifier (`is_task_todo`,
+  `classify_task_view`) is unchanged and still decides `upcoming` / `past` /
+  `overdue` only.
+
+### Fixed
+- **`--refresh` no longer throws away what it fetches.** It used to disable the
+  whole response cache, so a 190-page `--details` crawl paid for every request
+  and kept none of it; the next run still served the old pages until their TTL
+  ran out. Reads are now bypassed and writes kept.
+- **Cached-replay tests skip a page they have no data for** instead of failing
+  on the network circuit breaker, and the submit-refresh fixtures use relative
+  due dates instead of hardcoded December ones that expired.
+
 ## [0.5.1] - 2026-11-02
 
 ### Fixed

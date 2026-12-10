@@ -2,34 +2,13 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import datetime
 from enum import Enum
 import re
-from typing import Any, Iterator
-
-_UNSUBMITTED_BASELINE: ContextVar[float | None] = ContextVar(
-    "tahuti_unsubmitted_baseline", default=None
-)
+from typing import Any
 
 _FRACTION_SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)")
 _PERCENT_SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-
-
-def get_unsubmitted_baseline() -> float | None:
-    """Return the active percentage baseline (0-100) for treating scores as unsubmitted."""
-    return _UNSUBMITTED_BASELINE.get()
-
-
-@contextmanager
-def unsubmitted_baseline_context(baseline: float | None) -> Iterator[None]:
-    """Temporarily set the unsubmitted percentage baseline for the current context."""
-    token = _UNSUBMITTED_BASELINE.set(baseline)
-    try:
-        yield
-    finally:
-        _UNSUBMITTED_BASELINE.reset(token)
 
 
 def extract_score_percentage(task: dict[str, Any]) -> float | None:
@@ -49,19 +28,6 @@ def extract_score_percentage(task: dict[str, Any]) -> float | None:
     if m:
         return float(m.group(1))
     return None
-
-
-def is_below_unsubmitted_baseline(
-    task: dict[str, Any], baseline: float | None = None
-) -> bool:
-    """Return True if *task* has a numeric score at or below the configured baseline."""
-    effective = baseline if baseline is not None else get_unsubmitted_baseline()
-    if effective is None:
-        return False
-    pct = extract_score_percentage(task)
-    if pct is None:
-        return False
-    return pct <= effective
 
 
 class SubmissionStatus(str, Enum):
@@ -292,12 +258,17 @@ def is_task_submitted_or_graded(task: dict[str, Any]) -> bool:
     return is_task_submitted(task) or is_task_graded(task)
 
 
-def is_task_todo(
-    task: dict[str, Any], unsubmitted_baseline: float | None = None
-) -> bool:
-    """Return True if task is uncompleted (unsubmitted and ungraded, or below baseline)."""
-    if is_below_unsubmitted_baseline(task, unsubmitted_baseline):
-        return True
+def is_task_todo(task: dict[str, Any]) -> bool:
+    """Return True if task is uncompleted (unsubmitted and ungraded).
+
+    This is the *timeline* classifier, and it stays exactly what it was before
+    the configurable baseline was added: it decides which view a task lands in
+    and nothing else.  "Still work for me" is a different question with a
+    different answer — a scored task can be resubmitted, and an empty homework
+    scored 50% was never handed in — and it is answered by
+    tahuti.todo.classify_task_todo, which reads dropbox evidence this function
+    has no access to.
+    """
     if is_task_submitted(task):
         return False
     grade_status = get_grade_status(task)
@@ -360,7 +331,6 @@ def _is_task_past_due(
 def classify_task_view(
     task: dict[str, Any],
     now_ref: datetime | None = None,
-    unsubmitted_baseline: float | None = None,
 ) -> str:
     """Classify a task into canonical timeline views: 'upcoming', 'overdue', 'past'."""
     from .client import parse_due_date
@@ -385,7 +355,7 @@ def classify_task_view(
         return "upcoming"
 
     # Due date is in the past: if task is incomplete/todo, it is overdue
-    if is_task_todo(task, unsubmitted_baseline=unsubmitted_baseline):
+    if is_task_todo(task):
         return "overdue"
     return "past"
 
@@ -394,7 +364,6 @@ def format_grade_display(
     task: dict[str, Any],
     standalone: bool = False,
     now_ref: datetime | None = None,
-    unsubmitted_baseline: float | None = None,
 ) -> str:
     """Format single unified grade display string.
 
@@ -427,9 +396,6 @@ def format_grade_display(
             grade_str = ""
 
         if grade_str:
-            if is_below_unsubmitted_baseline(task, unsubmitted_baseline):
-                prefix = "⚠ Unsubmitted" if _is_task_past_due(task, now_ref) else "Unsubmitted"
-                return f"{prefix} · {grade_str}"
             return grade_str
 
     if grade_status == GradeStatus.NOT_APPLICABLE:

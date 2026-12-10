@@ -50,6 +50,7 @@ class TestBuildParser:
             "feedback",
             "class",
             "grades",
+            "todo",
         }
         assert set(choices.keys()) == expected
 
@@ -174,6 +175,8 @@ def _mock_build_client_result(mock_client, email="a@b.com"):
     mock_state.profile.default_view = "all"
     mock_state.profile.default_details = False
     mock_state.profile.default_pages = 10
+    # Read straight into the JSON payload, so it has to be a real number.
+    mock_state.profile.empty_homework_pct = 50.0
     return mock_state, mock_client, email
 
 

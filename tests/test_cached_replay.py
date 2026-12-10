@@ -52,6 +52,29 @@ def has_local_cache() -> bool:
     return find_local_cache() is not None
 
 
+def _is_cached(client: ManageBacClient, path: str) -> bool:
+    """True when *path* has an entry in the client's response cache."""
+    url = path if path.startswith("http") else f"{client.base}{path}"
+    try:
+        return client.cache.get_entry(url) is not None
+    except Exception:
+        return False
+
+
+def require_cached(harness: "OfflineClientHarness", *paths: str) -> None:
+    """Skip the calling test when any of *paths* is absent from the local cache.
+
+    The suite replays whatever the local cache happens to hold, and a page that
+    was never fetched — or has since been evicted — says nothing about the code
+    under test.  Without this, a missing page surfaces as the circuit breaker
+    raising mid-test, which reads as a product failure rather than as missing
+    data.  The class-level skip only proves that *some* cache exists.
+    """
+    missing = [p for p in paths if not _is_cached(harness.client, p)]
+    if missing:
+        pytest.skip(f"not in local response cache: {', '.join(missing)}")
+
+
 class OfflineClientHarness:
     """ManageBacClient wired strictly to local response cache with circuit breaker."""
 
@@ -163,6 +186,7 @@ class TestCachedReplay:
     def test_task_detail_and_attachments(self, harness: OfflineClientHarness):
         """Replay task details: verify description and both short blob and S3 attachments."""
         # Task 27538237 in Chemistry 11516095 contains both short blob path and S3 attachment
+        require_cached(harness, "/student/classes/11516095/core_tasks/27538237")
         detail = harness.client.get_task_detail("/student/classes/11516095/core_tasks/27538237")
         assert detail is not None
         assert "description" in detail or "description_html" in detail
@@ -184,6 +208,11 @@ class TestCachedReplay:
 
     def test_task_dropbox_inspection(self, harness: OfflineClientHarness):
         """Replay task dropbox page: verify form extraction and submissions query."""
+        require_cached(
+            harness,
+            "/student/classes/11516148/core_tasks/27610522",
+            "/student/classes/11516148/core_tasks/27610522/dropbox",
+        )
         detail = harness.client.get_task_detail("/student/classes/11516148/core_tasks/27610522")
         assert detail is not None
         assert detail.get("has_submit_button") is True
@@ -228,11 +257,15 @@ class TestCachedReplay:
     def test_calendar_and_webcal_feed(self, harness: OfflineClientHarness):
         """Replay /student/calendar and .ics feeds: parse events, timestamps, and titles."""
         # 1. Calendar page yields valid webcal URL
+        require_cached(harness, "/student/calendar")
         soup = harness.client._get("/student/calendar")
         assert soup.find("a", href=re.compile(r"webcal://")) is not None
         webcal_url = harness.client._webcal_url()
         assert webcal_url.startswith("https://")
         assert ".ics" in webcal_url
+        # The feed URL carries a per-account token, so it is only known once the
+        # calendar page has been replayed — and it is cached under that URL.
+        require_cached(harness, webcal_url)
 
         # 2. iCal feed content
         feed = harness.client.get_ical_feed()

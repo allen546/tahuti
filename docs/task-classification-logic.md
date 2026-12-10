@@ -13,6 +13,17 @@ original unless a specific change is approved.
 "Original" means `main` (the `0.4.0` release). "Current" means the review branch,
 which adds canonicalisation of ManageBac's submission wording.
 
+> **Updated 2026-12-10 (v0.7.0).** The freeze described here still governs
+> `[upcoming]` / `[past]` / `[overdue]` and the per-task grade column — nothing
+> in this document's scope changed, and `5's measurements still hold. What did
+> change is that `--todo` and `--completed` no longer call `is_task_todo`: they
+> run the ladder in `src/tahuti/todo.py`, which adds dropbox evidence, the
+> empty-homework signature and local pin/done overrides. The two answers are
+> *allowed* to disagree — a scored task can be resubmitted, and an empty
+> homework scored 50% was never handed in — and `overdue` is unchanged by it.
+> The retired `--unsubmitted-baseline` flag and its
+> `defaults.unsubmitted_baseline` key went with that change.
+
 ---
 
 ## 1. The pipeline

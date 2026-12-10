@@ -1,10 +1,22 @@
 # Unified Task Status, Lifecycle, and CLI Presentation Design
 
 **Date:** 2026-09-05  
-**Status:** In Review  
+**Status:** Superseded (2026-12-10, v0.7.0)  
 **Author:** Allen Sun & Antigravity  
 
 ---
+
+> **Superseded.** The domain model in `3 still stands and is still the single
+> source of truth for submission status, grading status and the timeline views
+> (``upcoming`` / ``past`` / ``overdue``). What it no longer describes is
+> ``--todo`` / ``--completed``: since v0.7.0 those run the separate ladder in
+> ``src/tahuti/todo.py``, which adds three things this document never had —
+> dropbox evidence read off the real detail page (files already uploaded,
+> whether an upload control is still offered, whether a late upload is allowed),
+> the school's empty-homework signature (score == floor(50% × max)), and local
+> pin/done overrides. ``is_task_todo`` itself was not changed by that work; it
+> still decides views only. The equation "Task is Todo ⟺ … matched by
+> ``--todo``" further down is the specific claim this supersedes.
 
 ## 1. Objective
 
